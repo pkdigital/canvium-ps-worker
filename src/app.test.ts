@@ -127,6 +127,19 @@ describe.skipIf(!HAS_GS || !HAS_MUTOOL)("pdf render", () => {
     }
   }, 30_000);
 
+  it("returns each page's text layer with its image when asked", async () => {
+    const ps = `%!PS-Adobe-3.0\n%%Pages: 3\n${[1, 2, 3].map((n) => `%%Page: ${n} ${n}\n/Helvetica findfont 36 scalefont setfont 72 700 moveto (Page ${n}) show showpage\n`).join("")}%%EOF\n`;
+    const pdf = await pdfOf(ps);
+    const read = async (query: string) =>
+      (await (await app.request(`/pdf/pages?${query}`, { method: "POST", body: pdf })).text()).trim().split("\n").map((l) => JSON.parse(l) as { page?: number; text?: string });
+    const withText = await read("pages=2,3&size=64&text=1");
+    expect(withText.slice(0, 2).map((l) => [l.page, l.text])).toEqual([
+      [2, "Page 2"],
+      [3, "Page 3"],
+    ]);
+    expect((await read("pages=2&size=64"))[0]).not.toHaveProperty("text");
+  }, 30_000);
+
   it("refuses bad page lists and PDFs it can't open", async () => {
     const pdf = await pdfOf(TWO_PAGE_PS);
     for (const q of ["", "?pages=0", "?pages=a", "?pages=1,", "?pages=1&size=5"]) {

@@ -93,7 +93,7 @@ export async function renderPdfPage(bytes: Uint8Array, page = 1, longSide = 2048
     if (withText) {
       const raw = await readFile(textFile, "utf8").catch(() => "");
       // Collapse the layout whitespace mutool keeps, but keep paragraph breaks.
-      text = raw.replace(/\f/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim().slice(0, MAX_TEXT_CHARS);
+      text = tidyText(raw);
     }
     return { png, pages, widthPt, heightPt, text };
   } finally {
@@ -101,8 +101,11 @@ export async function renderPdfPage(bytes: Uint8Array, page = 1, longSide = 2048
   }
 }
 
-/** One page from renderPdfPages: its PNG, or why it couldn't be drawn. */
-export type PageImage = { page: number; png: Buffer } | { page: number; error: string };
+/** One page from renderPdfPages: its PNG, or why it couldn't be drawn; with its text layer when asked for. */
+export type PageImage = ({ page: number; png: Buffer } | { page: number; error: string }) & { text?: string };
+
+/** Collapse the layout whitespace mutool keeps, but keep paragraph breaks; at most MAX_TEXT_CHARS. */
+const tidyText = (raw: string) => raw.replace(/\f/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim().slice(0, MAX_TEXT_CHARS);
 
 /**
  * Several pages of a PDF, drawn by one `mutool draw` over the page list, so the file is written
@@ -111,9 +114,11 @@ export type PageImage = { page: number; png: Buffer } | { page: number; error: s
  * opened (ConvertError if it can't be: damaged, password protected); `images` then yields each
  * page, in order, as soon as mutool has finished it, so callers can stream them on while later
  * pages are still being drawn. A page that can't be drawn yields an error and the rest carry on.
- * Stopping early (return() on the iterator) kills mutool and deletes the files.
+ * With `withText`, each page also carries its text layer (empty for scans), extracted by a second
+ * mutool alongside the drawing. Stopping early (return() on the iterator) kills mutool and deletes
+ * the files.
  */
-export async function renderPdfPages(bytes: Uint8Array, pages: number[], longSide = 2048): Promise<{ total: number; images: AsyncGenerator<PageImage> }> {
+export async function renderPdfPages(bytes: Uint8Array, pages: number[], longSide = 2048, withText = false): Promise<{ total: number; images: AsyncGenerator<PageImage> }> {
   const dir = await mkdtemp(join(tmpdir(), "pdf-"));
   const input = join(dir, "in.pdf");
   let total: number;
@@ -131,11 +136,27 @@ export async function renderPdfPages(bytes: Uint8Array, pages: number[], longSid
     throw err;
   }
   const list = [...new Set(pages)].filter((p) => p >= 1 && p <= total).sort((a, b) => a - b);
-  return { total, images: drawPages(dir, input, list, longSide) };
+  return { total, images: drawPages(dir, input, list, longSide, withText) };
 }
 
-async function* drawPages(dir: string, input: string, list: number[], longSide: number): AsyncGenerator<PageImage> {
+async function* drawPages(dir: string, input: string, list: number[], longSide: number, withText: boolean): AsyncGenerator<PageImage> {
   const file = (page: number) => join(dir, `p${page}.png`);
+  // Text of every page, in parallel with the drawing (much quicker than drawing, so it is ready first).
+  const texter = withText && list.length
+    ? spawn("mutool", ["draw", "-q", "-F", "txt", "-o", join(dir, "p%d.txt"), input, list.join(",")], { cwd: dir, stdio: "ignore" })
+    : null;
+  const textDone = texter
+    ? new Promise<void>((resolve) => {
+        texter.on("close", () => resolve());
+        texter.on("error", () => resolve());
+      })
+    : Promise.resolve();
+  const textOf = async (page: number): Promise<{ text?: string }> => {
+    if (!texter) return {};
+    await textDone;
+    const raw = await readFile(join(dir, `p${page}.txt`), "utf8").catch(() => null);
+    return raw === null ? {} : { text: tidyText(raw) };
+  };
   let exited = false;
   let stderr = "";
   const child = list.length
@@ -155,10 +176,10 @@ async function* drawPages(dir: string, input: string, list: number[], longSide: 
       if (exited || (i + 1 < list.length && existsSync(file(list[i + 1]!)))) {
         const png = await readFile(file(page)).catch(() => null);
         await rm(file(page), { force: true });
-        if (png && png.length >= 8 && png.subarray(1, 4).toString("latin1") === "PNG") yield { page, png };
+        if (png && png.length >= 8 && png.subarray(1, 4).toString("latin1") === "PNG") yield { page, png, ...(await textOf(page)) };
         else {
           const why = stderr.split("\n").find((l) => /error/i.test(l))?.trim();
-          yield { page, error: `PDF page ${page} produced no image${why ? `: ${why.slice(0, 200)}` : ""}` };
+          yield { page, error: `PDF page ${page} produced no image${why ? `: ${why.slice(0, 200)}` : ""}`, ...(await textOf(page)) };
         }
         i++;
         lastProgress = Date.now();
@@ -166,6 +187,7 @@ async function* drawPages(dir: string, input: string, list: number[], longSide: 
       }
       if (Date.now() - lastProgress > TIMEOUT_MS) {
         child?.kill("SIGKILL");
+        texter?.kill("SIGKILL");
         for (const p of list.slice(i)) yield { page: p, error: `PDF page ${p} took longer than ${TIMEOUT_MS / 1000}s` };
         return;
       }
@@ -173,6 +195,8 @@ async function* drawPages(dir: string, input: string, list: number[], longSide: 
     }
   } finally {
     if (child && !exited) child.kill("SIGKILL");
+    if (texter && texter.exitCode === null) texter.kill("SIGKILL");
+    await textDone;
     await rm(dir, { recursive: true, force: true });
   }
 }

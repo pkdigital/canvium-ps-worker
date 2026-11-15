@@ -83,7 +83,8 @@ const MAX_PAGES = 500;
  * POST PDF bytes; draws several pages in one pass and streams them back as they are finished,
  * as NDJSON: one line per page, `{ page, png (base64) }` or `{ page, error }` for a page that
  * couldn't be drawn, then `{ done: true, pages }` (the document's page count). Query: pages (a
- * comma-separated list, e.g. 2,3,5; pages past the end are left out), size (as /pdf/render).
+ * comma-separated list, e.g. 2,3,5; pages past the end are left out), size (as /pdf/render),
+ * text=1 (each page line also carries `text`, its text layer: empty for scanned pages).
  * 422 JSON `{ error }` when the PDF can't be opened. A response without the done line was cut
  * short (treat the missing pages as failed).
  */
@@ -94,11 +95,12 @@ app.post("/pdf/pages", async (c) => {
     return c.json({ error: `pages must be a comma-separated list of 1 to ${MAX_PAGES} page numbers` }, 400);
   }
   if (!Number.isInteger(size) || size < 16 || size > 4096) return c.json({ error: "size must be 16-4096" }, 400);
+  const withText = c.req.query("text") === "1";
   const bytes = new Uint8Array(await c.req.arrayBuffer());
   if (bytes.length === 0) return c.json({ error: "empty body" }, 400);
   let drawn: Awaited<ReturnType<typeof renderPdfPages>>;
   try {
-    drawn = await renderPdfPages(bytes, pages, size);
+    drawn = await renderPdfPages(bytes, pages, size, withText);
   } catch (err) {
     if (err instanceof ConvertError) return c.json({ error: err.message }, 422);
     throw err;
@@ -112,8 +114,10 @@ app.post("/pdf/pages", async (c) => {
       if (next.done) {
         ctrl.enqueue(line({ done: true, pages: total }));
         ctrl.close();
-      } else if ("png" in next.value) ctrl.enqueue(line({ page: next.value.page, png: next.value.png.toString("base64") }));
-      else ctrl.enqueue(line(next.value));
+      } else if ("png" in next.value) {
+        const { page, png, text } = next.value;
+        ctrl.enqueue(line({ page, png: png.toString("base64"), ...(text !== undefined ? { text } : {}) }));
+      } else ctrl.enqueue(line(next.value));
     },
     async cancel() {
       await images.return(undefined);
