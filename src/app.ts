@@ -5,6 +5,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { ConvertError, ghostscriptVersion, postscriptToPdf } from "./convert.ts";
 import { mupdfVersion, renderPdfPage, renderPdfPages } from "./pdf.ts";
+import { parseOptions, processPdf } from "./process.ts";
 
 const MAX_BYTES = Number(process.env.MAX_BYTES ?? 200 * 1024 * 1024);
 const SOURCE = "https://github.com/pkdigital/canvium-ps-worker";
@@ -124,6 +125,71 @@ app.post("/pdf/pages", async (c) => {
     },
   });
   return c.body(body, 200, { "content-type": "application/x-ndjson", "x-pages": String(total), "x-source": SOURCE });
+});
+
+/**
+ * POST multipart/form-data: `file` (a PDF, or a picture: JPEG, PNG, TIFF, GIF, BMP), `options` (JSON, below) and,
+ * for a picture watermark, `mark` (PNG or JPEG). Options combine: `pages` (page numbers; default every page),
+ * `autorotate` (sideways pages turned upright from their text), `paper` ({ width, height } in points: each page fitted
+ * onto it without cropping, centred, the paper turned to the page's orientation), `watermark` ({ text } or
+ * { image: true }, `position` top-left | top-right | bottom-left | bottom-right | centre | tiled, `opacity` 0-1),
+ * `optimise` (screen | ebook | print: Ghostscript's PDFSETTINGS, kept only when smaller) and `split`.
+ * Without split: 200 application/pdf (header x-pages). With split: 200 application/x-ndjson, one line per page
+ * `{ page, pdf (base64) }` as each is made, then `{ done: true, pages }`; a line `{ error }` and no done line
+ * when one fails. 400 for bad options; 422 JSON `{ error }` when the file can't be read.
+ */
+app.post("/pdf/process", async (c) => {
+  let form: Record<string, string | File | (string | File)[]>;
+  try {
+    form = await c.req.parseBody();
+  } catch {
+    return c.json({ error: "send multipart/form-data with file and options" }, 400);
+  }
+  const file = form.file;
+  if (!(file instanceof File) || file.size === 0) return c.json({ error: "file missing or empty" }, 400);
+  let raw: unknown = {};
+  if (typeof form.options === "string" && form.options.trim()) {
+    try {
+      raw = JSON.parse(form.options);
+    } catch {
+      return c.json({ error: "options must be JSON" }, 400);
+    }
+  }
+  const opts = parseOptions(raw);
+  if (typeof opts === "string") return c.json({ error: opts }, 400);
+  const mark = form.mark instanceof File ? new Uint8Array(await form.mark.arrayBuffer()) : undefined;
+  if (opts.watermark?.image && !mark?.length) return c.json({ error: "watermark image: true needs the picture as the mark part" }, 400);
+  let out: Awaited<ReturnType<typeof processPdf>>;
+  try {
+    out = await processPdf(new Uint8Array(await file.arrayBuffer()), opts, mark);
+  } catch (err) {
+    if (err instanceof ConvertError) return c.json({ error: err.message }, 422);
+    throw err;
+  }
+  if ("pdf" in out) return c.body(new Uint8Array(out.pdf), 200, { "content-type": "application/pdf", "x-pages": String(out.pages), "x-source": SOURCE });
+  const { split, pages } = out;
+  const line = (o: unknown) => new TextEncoder().encode(`${JSON.stringify(o)}\n`);
+  const body = new ReadableStream<Uint8Array>({
+    async pull(ctrl) {
+      try {
+        const next = await split.next();
+        if (next.done) {
+          ctrl.enqueue(line({ done: true, pages }));
+          ctrl.close();
+        } else {
+          ctrl.enqueue(line({ page: next.value.page, pdf: next.value.pdf.toString("base64") }));
+        }
+      } catch (err) {
+        ctrl.enqueue(line({ error: err instanceof Error ? err.message : String(err) }));
+        ctrl.close();
+        await split.return(undefined);
+      }
+    },
+    async cancel() {
+      await split.return(undefined);
+    },
+  });
+  return c.body(body, 200, { "content-type": "application/x-ndjson", "x-pages": String(pages), "x-source": SOURCE });
 });
 
 app.onError((err, c) => {
