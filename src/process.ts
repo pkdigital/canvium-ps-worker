@@ -182,7 +182,7 @@ export async function processPdf(bytes: Uint8Array, opts: ProcessOptions, mark?:
         }
         if (await stat(fixedFile).catch(() => null)) await rename(fixedFile, to);
       }
-      if (pdfa && !declaresPdfA2(await readFile(to).catch(() => new Uint8Array()))) throw new ConvertError("Ghostscript couldn't make this PDF a PDF/A");
+      if (pdfa && !declaresPdfA2(await readFile(to).catch(() => new Uint8Array()))) throw new ConvertError("PDF/A could not be made from this document");
     };
     const ghostscript = async (args: string[], what: string, pdfa = false) => {
       const out = next();
