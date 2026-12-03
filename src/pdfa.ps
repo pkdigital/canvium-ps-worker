@@ -1,0 +1,21 @@
+%!
+% Copyright (C) 2026 PK Digital
+% SPDX-License-Identifier: AGPL-3.0-only
+%
+% Run by Ghostscript before the document when /pdf/process makes a PDF/A (process.ts): the sRGB output intent
+% PDF/A requires, from the ICC profile named on the command line (-sPDFAICC=<path>, readable with
+% --permit-file-read=<path>). Based on Ghostscript's lib/PDFA_def.ps, with the profile's components fixed at 3
+% (-sColorConversionStrategy=RGB) and the document's Info left as it is.
+/ICCProfile PDFAICC def
+[/_objdef {icc_PDFA} /type /stream /OBJ pdfmark
+[{icc_PDFA} << /N 3 >> /PUT pdfmark
+[{icc_PDFA} ICCProfile (r) file /PUT pdfmark
+[/_objdef {OutputIntent_PDFA} /type /dict /OBJ pdfmark
+[{OutputIntent_PDFA} <<
+  /Type /OutputIntent
+  /S /GTS_PDFA1
+  /DestOutputProfile {icc_PDFA}
+  /OutputConditionIdentifier (sRGB IEC61966-2.1)
+  /Info (sRGB IEC61966-2.1)
+>> /PUT pdfmark
+[{Catalog} << /OutputIntents [ {OutputIntent_PDFA} ] >> /PUT pdfmark

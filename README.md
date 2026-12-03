@@ -6,7 +6,7 @@ by running [Ghostscript](https://ghostscript.com/), and renders PDF pages to PNG
 
 It is the PostScript converter and PDF renderer for [Canvium](https://canvium.com), which makes
 previews and thumbnails from the result, and its PDF options: one PDF per page, smaller PDFs, sideways
-pages turned upright, pages fitted to a paper size, and watermarks. It is published on its own, under the GNU Affero General
+pages turned upright, pages fitted to a paper size, watermarks, and PDF/A for archiving. It is published on its own, under the GNU Affero General
 Public License v3, because it ships Ghostscript and MuPDF (both AGPL-3.0).
 
 ## How it uses Ghostscript and MuPDF
@@ -19,6 +19,8 @@ Public License v3, because it ships Ghostscript and MuPDF (both AGPL-3.0).
   (`mutool`) for each request. Nothing links against `libmupdf`.
 - Fitting pages to paper and drawing watermarks is a script, [`src/layout.js`](src/layout.js), run by the
   same unmodified binary (`mutool run`), MuPDF's own scripting; it is part of this repository and its licence.
+  So is [`src/pdfa-fix.js`](src/pdfa-fix.js), which fixes what Ghostscript leaves in a PDF/A that PDF/A doesn't
+  allow, and [`src/pdfa.ps`](src/pdfa.ps), the PostScript Ghostscript runs to give a PDF/A its sRGB output intent.
 - Source for both: `apt-get source ghostscript mupdf` on Debian bookworm, or the matching releases
   at <https://ghostscript.com/releases/> and <https://mupdf.com/releases/>. `GET /health` reports
   both versions.
@@ -38,7 +40,7 @@ EPS pages are cropped to the file's `%%BoundingBox`. Multi-page PostScript keeps
 
 ### `/pdf/process` options
 
-They combine; each is optional. They run in this order: pages, auto-rotate, paper and watermark, optimise, split.
+They combine; each is optional. They run in this order: pages, auto-rotate, paper and watermark, optimise, PDF/A, split.
 
 | Option | Value | What it does |
 | --- | --- | --- |
@@ -47,9 +49,10 @@ They combine; each is optional. They run in this order: pages, auto-rotate, pape
 | `paper` | `{ "width": 595.28, "height": 841.89 }` | Points, either way round. Each page is scaled to fit the paper without cropping and centred, the paper turned to the page's own orientation. A picture is placed on a page of its own size first, so it is fitted the same way. |
 | `watermark` | `{ "text": "DRAFT", "position": "centre", "opacity": 0.15 }` or `{ "image": true, ... }` | Text (Helvetica Bold, mid grey, Latin characters) or the `mark` picture on every page, upright as the page is shown. `position`: `top-left`, `top-right`, `bottom-left`, `bottom-right` (a quarter of the page's short side wide, inside a 4% margin), `centre` (60% of the page's width) or `tiled` (a grid turned 30°); default `centre`. `opacity`: more than 0, at most 1; default 0.3. |
 | `optimise` | `"screen"`, `"ebook"` or `"print"` | Ghostscript's `PDFSETTINGS` (`/screen`, `/ebook`, `/printer`: images at 72, 150 and 300 dpi, duplicate images and fonts shared). The result is kept only when it is smaller. |
+| `pdfa` | `true` | A PDF/A-2b (archival PDF), made by Ghostscript (`-dPDFA=2 -dPDFACompatibilityPolicy=1 -sColorConversionStrategy=RGB`, with an sRGB output intent from `src/pdfa.ps`): every colour converted to sRGB, every font embedded, and what PDF/A doesn't allow left out (overprint modes, JavaScript, non-printing annotations, interpolated images' interpolation). Then `src/pdfa-fix.js` (mutool) fixes what Ghostscript leaves: transparency groups blending in CMYK blend in RGB, every use of a Separation colour gets one tint transform (the registration colour, `/All`, white to black), and font names that aren't UTF-8 are written in ASCII. The result must declare PDF/A-2 in its metadata, or the request fails with `422`. With `optimise`, in the same Ghostscript pass, and kept whatever its size; with `split`, each page is made PDF/A as it is split off. Needs Ghostscript's sRGB profile (`PDFA_ICC`, default `/usr/share/color/icc/ghostscript/srgb.icc`, from Debian's and Ubuntu's Ghostscript packages). |
 | `split` | `true` | One PDF per page, streamed back as NDJSON. |
 
-Settings (environment): `PORT` (default 8080), `GS_TIMEOUT_MS` (default 120000),
+Settings (environment): `PORT` (default 8080), `GS_TIMEOUT_MS` (default 120000), `PDFA_ICC` (above),
 `MUTOOL_TIMEOUT_MS` (default 60000), `MAX_BYTES` (default 200 MB).
 
 ## Run it

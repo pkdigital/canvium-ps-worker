@@ -1,4 +1,4 @@
-# canvium-ps-worker: PostScript/EPS -> PDF, PDF page -> PNG, and PDF options (split, optimise, rotate, paper, watermark), over HTTP.
+# canvium-ps-worker: PostScript/EPS -> PDF, PDF page -> PNG, and PDF options (split, optimise, rotate, paper, watermark, PDF/A), over HTTP.
 # Ghostscript and MuPDF are Debian's unmodified packages, run as separate programs (never linked).
 # Sources: `apt-get source ghostscript mupdf` (Debian bookworm), https://ghostscript.com/releases/
 # and https://mupdf.com/releases/

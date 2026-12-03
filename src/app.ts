@@ -133,7 +133,7 @@ app.post("/pdf/pages", async (c) => {
  * `autorotate` (sideways pages turned upright from their text), `paper` ({ width, height } in points: each page fitted
  * onto it without cropping, centred, the paper turned to the page's orientation), `watermark` ({ text } or
  * { image: true }, `position` top-left | top-right | bottom-left | bottom-right | centre | tiled, `opacity` 0-1),
- * `optimise` (screen | ebook | print: Ghostscript's PDFSETTINGS, kept only when smaller) and `split`.
+ * `optimise` (screen | ebook | print: Ghostscript's PDFSETTINGS, kept only when smaller), `pdfa` (PDF/A-2b) and `split`.
  * Without split: 200 application/pdf (header x-pages). With split: 200 application/x-ndjson, one line per page
  * `{ page, pdf (base64) }` as each is made, then `{ done: true, pages }`; a line `{ error }` and no done line
  * when one fails. 400 for bad options; 422 JSON `{ error }` when the file can't be read.

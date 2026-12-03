@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,17 @@ const run = promisify(execFile);
 const TIMEOUT_MS = Number(process.env.GS_TIMEOUT_MS ?? 120_000);
 /** The mutool script that fits pages to paper and draws watermarks (run by mutool, not Node). */
 const LAYOUT_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "layout.js");
+/** The PostScript Ghostscript runs before the document to give a PDF/A its sRGB output intent. */
+const PDFA_PREFIX = join(dirname(fileURLToPath(import.meta.url)), "pdfa.ps");
+/** The mutool script that fixes what Ghostscript leaves in a PDF/A that PDF/A doesn't allow (CMYK blending spaces). */
+const PDFA_FIX_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "pdfa-fix.js");
+/** The sRGB ICC profile Ghostscript's package ships (Debian and Ubuntu: libgs-common). */
+const PDFA_ICC = process.env.PDFA_ICC ?? "/usr/share/color/icc/ghostscript/srgb.icc";
+/**
+ * Ghostscript's PDF/A-2b: colours converted to sRGB, every font embedded, and what PDF/A doesn't allow left out
+ * (PDFACompatibilityPolicy=1: e.g. overprint modes, JavaScript and non-printing annotations) rather than giving up.
+ */
+const PDFA_ARGS = ["-dPDFA=2", "-dPDFACompatibilityPolicy=1", "-sColorConversionStrategy=RGB", `--permit-file-read=${PDFA_ICC}`, `-sPDFAICC=${PDFA_ICC}`];
 
 export const OPTIMISE = ["screen", "ebook", "print"] as const;
 export type Optimise = (typeof OPTIMISE)[number];
@@ -38,6 +49,8 @@ export interface ProcessOptions {
   paper?: { width: number; height: number };
   /** Text, or the picture sent with the request, on every page. Opacity 0-1. */
   watermark?: { text?: string; image?: boolean; position: Position; opacity: number };
+  /** PDF/A-2b (archival): Ghostscript's last pass over the result, or over each page of a split. */
+  pdfa?: boolean;
 }
 
 export type Processed = { pdf: Buffer; pages: number } | { split: AsyncGenerator<{ page: number; pdf: Buffer }>; pages: number };
@@ -46,7 +59,7 @@ export type Processed = { pdf: Buffer; pages: number } | { split: AsyncGenerator
 export function parseOptions(json: unknown): ProcessOptions | string {
   if (json === null || typeof json !== "object" || Array.isArray(json)) return "options must be a JSON object";
   const o = json as Record<string, unknown>;
-  const known = new Set(["pages", "split", "autorotate", "optimise", "paper", "watermark"]);
+  const known = new Set(["pages", "split", "autorotate", "optimise", "paper", "watermark", "pdfa"]);
   const extra = Object.keys(o).find((k) => !known.has(k));
   if (extra) return `unknown option: ${extra}`;
   const out: ProcessOptions = {};
@@ -56,7 +69,7 @@ export function parseOptions(json: unknown): ProcessOptions | string {
     }
     out.pages = [...new Set(o.pages as number[])].sort((a, b) => a - b);
   }
-  for (const k of ["split", "autorotate"] as const) {
+  for (const k of ["split", "autorotate", "pdfa"] as const) {
     if (o[k] === undefined) continue;
     if (typeof o[k] !== "boolean") return `${k} must be true or false`;
     out[k] = o[k] as boolean;
@@ -96,19 +109,27 @@ function failed(err: unknown, what: string): never {
 }
 
 const isPdf = (b: Uint8Array) => b.length >= 5 && Buffer.from(b.subarray(0, 1024)).includes("%PDF-");
+/**
+ * Whether a PDF declares PDF/A-2 in its XMP metadata (Ghostscript writes it uncompressed). Ghostscript falls back to
+ * a plain PDF when it can't make a PDF/A, saying so only on stderr: this catches that.
+ */
+export const declaresPdfA2 = (b: Uint8Array) => /pdfaid:part(?:='2'|="2"|>2<)/.test(Buffer.from(b).toString("latin1"));
 
 /**
  * Applies the options to a PDF, or to a picture (JPEG, PNG, TIFF, GIF, BMP: placed on a page of its own size first),
  * each step an unmodified `gs` or `mutool` run: the pages wanted (mutool merge), auto-rotate (Ghostscript's
  * AutoRotatePages, from the direction of the text), paper and watermark (mutool run layout.js), optimise (Ghostscript's
- * PDFSETTINGS; kept only when smaller), then split (mutool merge, one page each). ConvertError for files that can't
- * be read or options that leave no pages.
+ * PDFSETTINGS; kept only when smaller), PDF/A (Ghostscript, PDFA=2; in the same pass as optimise and then always
+ * kept; then pdfa-fix.js, mutool), then split (mutool merge, one page each; with PDF/A, each page made PDF/A after it is split off, as mutool's
+ * new file has no output intent or metadata). ConvertError for files that can't be read, options that leave no
+ * pages, or a PDF/A Ghostscript couldn't make.
  */
 export async function processPdf(bytes: Uint8Array, opts: ProcessOptions, mark?: Uint8Array): Promise<Processed> {
   const dir = await mkdtemp(join(tmpdir(), "proc-"));
   let handedOver = false;
   try {
-    const exec = (cmd: string, args: string[]) => run(cmd, args, { timeout: TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, cwd: dir });
+    // A large buffer: Ghostscript warns once per object it changes for PDF/A.
+    const exec = (cmd: string, args: string[]) => run(cmd, args, { timeout: TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024, cwd: dir });
     let step = 0;
     const next = () => join(dir, `s${++step}.pdf`);
     const image = !isPdf(bytes);
@@ -145,19 +166,37 @@ export async function processPdf(bytes: Uint8Array, opts: ProcessOptions, mark?:
       }
     } else numbers = [1];
 
-    const ghostscript = async (args: string[], what: string) => {
-      const out = next();
+    /** One pdfwrite pass from `from` to `to`; with `pdfa`, a PDF/A-2b, checked. */
+    const gsPass = async (from: string, to: string, args: string[], what: string, pdfa = false) => {
       try {
-        await exec("gs", ["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dNOPROMPT", "-sDEVICE=pdfwrite", ...args, `-sOutputFile=${out}`, "-f", current]);
+        await exec("gs", ["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dNOPROMPT", "-sDEVICE=pdfwrite", ...(pdfa ? PDFA_ARGS : []), ...args, `-sOutputFile=${to}`, ...(pdfa ? [PDFA_PREFIX] : []), "-f", from]);
       } catch (err) {
         failed(err, what);
       }
+      if (pdfa) {
+        const fixedFile = `${to}.fixed.pdf`;
+        try {
+          await exec("mutool", ["run", PDFA_FIX_SCRIPT, to, fixedFile]);
+        } catch (err) {
+          failed(err, what);
+        }
+        if (await stat(fixedFile).catch(() => null)) await rename(fixedFile, to);
+      }
+      if (pdfa && !declaresPdfA2(await readFile(to).catch(() => new Uint8Array()))) throw new ConvertError("Ghostscript couldn't make this PDF a PDF/A");
+    };
+    const ghostscript = async (args: string[], what: string, pdfa = false) => {
+      const out = next();
+      await gsPass(current, out, args, what, pdfa);
       current = out;
     };
     const layout = opts.paper || opts.watermark || image;
+    // PDF/A of the whole file is the last Ghostscript pass, with optimise's settings when asked for; a split's pages are
+    // each made PDF/A as they are split off.
+    const pdfaWhole = !!opts.pdfa && !opts.split;
     // Auto-rotate before the layout (which turns the paper to each page's orientation); with no layout, in the same
-    // Ghostscript pass as optimise.
-    if (opts.autorotate && !image && (layout || !opts.optimise)) await ghostscript(["-dAutoRotatePages=/PageByPage"], "Auto-rotate");
+    // Ghostscript pass as optimise or PDF/A.
+    const rotateLater = !layout && !image && (!!opts.optimise || pdfaWhole);
+    if (opts.autorotate && !image && !rotateLater) await ghostscript(["-dAutoRotatePages=/PageByPage"], "Auto-rotate");
     if (layout) {
       const optionsFile = join(dir, "layout.json");
       const markFile = join(dir, "mark.img");
@@ -171,14 +210,18 @@ export async function processPdf(bytes: Uint8Array, opts: ProcessOptions, mark?:
       }
       current = out;
     }
-    if (opts.optimise) {
+    const rotate = `-dAutoRotatePages=${opts.autorotate && rotateLater ? "/PageByPage" : "/None"}`;
+    const optimise = opts.optimise ? [`-dPDFSETTINGS=/${PDFSETTINGS[opts.optimise]}`, "-dDetectDuplicateImages=true", "-dCompressFonts=true"] : [];
+    if (opts.optimise && !pdfaWhole) {
       const before = current;
-      const rotateToo = opts.autorotate && !image && !layout;
+      const rotateToo = opts.autorotate && rotateLater;
       // PDFSETTINGS turns on auto-rotation for screen and ebook; it's off unless asked for (it comes after, so it wins).
-      await ghostscript([`-dPDFSETTINGS=/${PDFSETTINGS[opts.optimise]}`, `-dAutoRotatePages=${rotateToo ? "/PageByPage" : "/None"}`, "-dDetectDuplicateImages=true", "-dCompressFonts=true"], "Optimise");
+      await ghostscript([...optimise, rotate], "Optimise");
       // A file that's already as small as it gets can come out larger: keep the smaller one, unless it was rotated too.
       if (!rotateToo && (await stat(current)).size >= (await stat(before)).size) current = before;
     }
+    // pdfwrite auto-rotates by default: off unless asked for. The PDF/A is kept whatever its size (it is what was asked for).
+    if (pdfaWhole) await ghostscript([...optimise, rotate], "Making the PDF/A", true);
 
     if (!opts.split) {
       const pdf = await readFile(current);
@@ -198,6 +241,12 @@ export async function processPdf(bytes: Uint8Array, opts: ProcessOptions, mark?:
               await exec("mutool", ["merge", "-o", out, final, String(i + 1)]);
             } catch (err) {
               failed(err, `Page ${pages[i]}`);
+            }
+            if (opts.pdfa) {
+              const one = join(dir, `page-${i + 1}-a.pdf`);
+              await gsPass(out, one, ["-dAutoRotatePages=/None"], `Page ${pages[i]} as PDF/A`, true);
+              await rm(out, { force: true });
+              await rename(one, out);
             }
             const pdf = await readFile(out);
             await rm(out, { force: true });
