@@ -24,9 +24,18 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  # One image per architecture, each built and smoke-tested on its own native runner
+  # (amd64 for Cloudflare and Linux machines, arm64 for Apple silicon), pushed as <tag>-<arch>.
   image:
     needs: test
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Build
@@ -41,11 +50,25 @@ jobs:
           curl -sf -X POST --data-binary @t.pdf 'localhost:8080/pdf/render?size=64' -o t.png
           head -c 4 t.png | grep -q 'PNG'
           docker stop ps
-      - name: Publish to ghcr.io
+      - name: Push to ghcr.io
         if: github.event_name == 'push'
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           IMAGE=ghcr.io/pkdigital/canvium-ps-worker
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAG="${GITHUB_REF#refs/tags/v}"; else TAG=main; fi
-          docker tag canvium-ps-worker "$IMAGE:$TAG"
-          docker push "$IMAGE:$TAG"
+          docker tag canvium-ps-worker "$IMAGE:$TAG-${{ matrix.arch }}"
+          docker push "$IMAGE:$TAG-${{ matrix.arch }}"
+
+  # The published tag: one manifest list over both architectures, so Docker picks the right one.
+  publish:
+    needs: image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish to ghcr.io
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMAGE=ghcr.io/pkdigital/canvium-ps-worker
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAG="${GITHUB_REF#refs/tags/v}"; else TAG=main; fi
+          docker buildx imagetools create -t "$IMAGE:$TAG" "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
+          docker buildx imagetools inspect "$IMAGE:$TAG"

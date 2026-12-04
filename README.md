@@ -73,7 +73,7 @@ docker run --rm -v "$PWD":/app -w /app --entrypoint npx canvium-ps-worker vitest
 ```
 
 Images are published to `ghcr.io/pkdigital/canvium-ps-worker` from `main` (tag `main`) and from
-version tags (`v0.1.0` → `0.1.0`).
+version tags (`v0.1.0` → `0.1.0`), for linux/amd64 and linux/arm64 (Apple silicon).
 
 ## Licence
 
